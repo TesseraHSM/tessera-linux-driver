@@ -308,6 +308,7 @@ static int tsra_ioq_pool_create_ioq(struct tsra_ioq_pool *pool, u16 ioq_id,
 	ioq_cfg.pri = tsra_priority;
 	ioq_cfg.dev = &pool->pdev->dev;
 	ioq_cfg.db = pool->ioq_db;
+	ioq_cfg.db_stride = pool->ioq_db_stride;
 	ioq_cfg.ops = pool->ioq_ops;
 	ioq_cfg.ioq_type = pool->ioq_type;
 	ioq_cfg.parent_sysfs_kobj = pool->parent_kobj;
@@ -484,6 +485,7 @@ int tsra_ioq_pool_init(struct tsra_ioq_pool *pool,
 	pool->ioq_start_idx = pool->ioq_select_id;
 	pool->ioq_size = cfg->ioq_size;
 	pool->ioq_db = cfg->ioq_db;
+	pool->ioq_db_stride = cfg->ioq_db_stride;
 	pool->ioq_ops = cfg->ioq_ops;
 	pool->msix_start = cfg->msix_start;
 	pool->msix_max_cnt = cfg->msix_max_cnt;

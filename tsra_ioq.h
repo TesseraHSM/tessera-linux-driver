@@ -190,6 +190,14 @@ struct tsra_ioq_ops {
 	u16 (*cqe_get_sq_head)(void *cqe);
 
 	/**
+	 * @cqe_fixup: Optional. Called with the command after its completion
+	 * queue entry has been copied to the buffer returned by @cqe and
+	 * before the command is completed, to convert a device specific entry
+	 * layout into the one the command code uses.
+	 */
+	void (*cqe_fixup)(void *cmd);
+
+	/**
 	 * @sqe_size: Submission queue entry size
 	 */
 	u16 (*sqe_size)(void);
@@ -249,6 +257,11 @@ struct tsra_ioq_cfg {
 	 * @db: Doorbell page address
 	 */
 	void *db;
+
+	/**
+	 * @db_stride: Bytes between consecutive doorbell registers
+	 */
+	u32 db_stride;
 
 	/**
 	 * @ops: Queue operations

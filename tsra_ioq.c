@@ -114,7 +114,7 @@ static int tsra_ioq_cq_init(struct tsra_ioq_cq *cq,
 	cq->cqe_size = cfg->ops->cqe_size();
 	cq->id = cfg->id;
 	cq->size = cfg->size;
-	cq->db = (u8 *)cfg->db + ((2 * cfg->id + 1) * 4);
+	cq->db = (u8 *)cfg->db + ((2 * cfg->id + 1) * cfg->db_stride);
 	cq->cqe_get_phase = cfg->ops->cqe_get_phase;
 	cq->cqe_get_cid = cfg->ops->cqe_get_cid;
 	cq->dev = cfg->dev;
@@ -241,7 +241,7 @@ static int tsra_ioq_sq_init(struct tsra_ioq_sq *sq,
 	sq->sqe_size = cfg->ops->sqe_size();
 	sq->id = cfg->id;
 	sq->size = cfg->size;
-	sq->db = (u8 *)cfg->db + ((2 * cfg->id) * 4);
+	sq->db = (u8 *)cfg->db + ((2 * cfg->id) * cfg->db_stride);
 	sq->dev = cfg->dev;
 	sq->mem_size = mem_size;
 	sq->mem = mem;
@@ -753,6 +753,10 @@ void tsra_ioq_complete_cmds(struct tsra_ioq *ioq)
 
 		// Free the tag so it can be used for future commands
 		tsra_ioq_store_free_ctx(&ioq->store, tag);
+
+		// Convert device specific completion layouts for the command code
+		if (ioq->ops->cqe_fixup)
+			ioq->ops->cqe_fixup(cmd);
 
 		// Indicate completion of the command
 		ioq->ops->complete_cmd(cmd, TSRA_IOQ_CMD_STS_SUCCESS);

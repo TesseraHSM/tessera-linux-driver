@@ -137,8 +137,10 @@ tsra_ioq_find_queue_for_submission(struct tsra_ioq_pool *ioq_pool,
 
 	if (rr_ioq) {
 		mutex_lock(&rr_ioq->submit_lock);
-		if (tsra_is_ioq_disabled(rr_ioq) == true)
-			rr_ioq = NULL;
+		if (tsra_is_ioq_disabled(rr_ioq) == true) {
+			mutex_unlock(&rr_ioq->submit_lock);
+			return NULL;
+		}
 		mutex_unlock(&rr_ioq->submit_lock);
 	}
 

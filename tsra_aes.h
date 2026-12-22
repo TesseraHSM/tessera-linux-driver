@@ -14,7 +14,6 @@
 struct tsra_ctrl;
 #define TSRA_AES_DEV_NAME "tsra-aes"
 
-#define AES_MIN_ID 256
 extern int tsra_num_aes_slots;
 #define AES_IOQ_SZ (tsra_num_aes_slots)
 /* For now we are hardcoding the MSIx start to 1
@@ -29,6 +28,7 @@ struct tsra_aes_cfg {
 	u16 ioq_id_start;
 	u16 ioq_size;
 	void *ioq_db;
+	u32 ioq_db_stride;
 	u16 msix_start;
 	u16 msix_max_cnt;
 };

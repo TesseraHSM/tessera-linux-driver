@@ -54,6 +54,26 @@ int tsra_hsm_generic_cmd_process(struct tsra_hsm *hsm,
 	struct tsra_ioq *ioq = NULL;
 	ktime_t start_time, end_time;
 
+	if (hsm->ctrl->layout->hsm_gen2 &&
+	    cmd->sqe.set == CP_CMD_SET_DATA_XFER) {
+		u64 addr = cmd->sqe.src_data.metadata_with_session.metadata_page_addr;
+		u32 len = cmd->sqe.src_data.metadata_with_session.metadata_size;
+
+		if (!addr || (addr & 4095) || !len || (len & 15) ||
+		    len > TSRA_MAX_DATA_XFER_BUFFERS * 16)
+			return -EINVAL;
+	}
+
+	if (hsm->ctrl->layout->hsm_gen2 &&
+	    cmd->sqe.set != CP_CMD_SESSION_GENERIC &&
+	    cmd->sqe.set != CP_CMD_SET_DATA_XFER) {
+		TSRA_DEV_LOG_ERROR(
+			dev,
+			"[ERROR:%s] Command set %d is not supported by this device\n",
+			__func__, cmd->sqe.set);
+		return -EOPNOTSUPP;
+	}
+
 	if (hsm->ioq_pool.ioq_select_id < HSM_MIN_ID) {
 		TSRA_DEV_LOG_INFO(
 			dev,

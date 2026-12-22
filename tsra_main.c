@@ -6,12 +6,41 @@
 
 #define PCI_VENDOR_ID_MSFT 0x1414
 #define PCI_DEVICE_ID_TSRA 0xC003
-#define BAR0_LEN SZ_4K
-#define BAR2_LEN SZ_4K
-#define BAR4_LEN SZ_4K
+#define PCI_DEVICE_ID_TSRA_GEN2 0xC008
 #define MIN_MSIX_CNT 3
-#define MAX_MSIX_CNT 32
 #define TSRA_DEFAULT_ABORT_TIMEOUT_IN_SECS (6) /* seconds */
+
+const struct tsra_hw_layout tsra_hw_layout_gen1 = {
+	.bar0_len = SZ_4K,
+	.db_reg_count = 1024,
+	.bar4_len = SZ_4K,
+	.aes_ioq_id_start = 256,
+	.max_msix_cnt = 32,
+	.aes_msix_start = 16,
+	.cp_sqe_pow2 = CP_SQE_SZ_POWOFTWO,
+	.cp_cqe_pow2 = CP_CQE_SZ_POWOFTWO,
+	.fp_cqe_pow2 = FP_CQE_SZ_POWOFTWO,
+	.hsm_gen2 = false,
+};
+
+/*
+ * Gen 2: 16 KiB register BAR, 4096 doorbell slots sized by CAP.DSTRD,
+ * 64 KiB MSI-X BAR. HSM queues use the 128 byte
+ * Gen2 submission and 64 byte Gen2 completion entries; AES queue IDs follow
+ * the HSM queue IDs. The three MSI-X vectors serve Admin, HSM, and AES.
+ */
+const struct tsra_hw_layout tsra_hw_layout_gen2 = {
+	.bar0_len = SZ_16K,
+	.db_reg_count = 4096,
+	.bar4_len = SZ_64K,
+	.aes_ioq_id_start = 515,
+	.max_msix_cnt = 3,
+	.aes_msix_start = 2,
+	.cp_sqe_pow2 = 7,
+	.cp_cqe_pow2 = 6,
+	.fp_cqe_pow2 = FP_CQE_SZ_POWOFTWO,
+	.hsm_gen2 = true,
+};
 
 /*
  * by default log_mask is configured to always log
@@ -91,50 +120,67 @@ static bool tsra_is_pf(struct pci_dev *pdev)
 	return ret ? true : false;
 }
 
-static int tsra_remap_bars(struct pci_dev *pdev)
+static int tsra_remap_bars(struct pci_dev *pdev, u32 *validated_stride)
 {
 	int err;
 	struct tsra_dev *mdev = pci_get_drvdata(pdev);
+	const resource_size_t bar0_len = mdev->layout->bar0_len;
+	resource_size_t bar2_len;
+	u32 db_stride;
+	const resource_size_t bar4_len = mdev->layout->bar4_len;
 
-	if (pci_resource_len(pdev, 0) != BAR0_LEN) {
+	if (pci_resource_len(pdev, 0) != bar0_len) {
 		err = -ENOMEM;
 		TSRA_DEV_LOG_ERROR(&pdev->dev, "Invalid BAR0 size\n");
 		goto invalid_bar0;
 	}
 
-	mdev->bar0 = ioremap(pci_resource_start(pdev, 0), BAR0_LEN);
+	mdev->bar0 = ioremap(pci_resource_start(pdev, 0), bar0_len);
 	if (!mdev->bar0) {
 		err = -ENOMEM;
 		TSRA_DEV_LOG_ERROR(&pdev->dev, "BAR0 remap error\n");
 		goto invalid_bar0;
 	}
 
-	if (pci_resource_len(pdev, 2) != BAR2_LEN) {
-		err = -ENOMEM;
-		TSRA_DEV_LOG_ERROR(&pdev->dev, "Invalid BAR2 size\n");
+	db_stride = tsra_ctrl_read_db_stride(mdev->bar0);
+	bar2_len = (resource_size_t)mdev->layout->db_reg_count * db_stride;
+	if (bar2_len < (mdev->layout->hsm_gen2 ? SZ_8K : SZ_4K) ||
+	    bar2_len > SZ_8M) {
+		err = -EINVAL;
+		TSRA_DEV_LOG_ERROR(&pdev->dev,
+				  "Invalid doorbell stride %u (BAR2 size %llu)\n",
+				  db_stride, (unsigned long long)bar2_len);
 		goto invalid_bar2;
 	}
-
-	mdev->bar2 = ioremap(pci_resource_start(pdev, 2), BAR2_LEN);
+	if (pci_resource_len(pdev, 2) != bar2_len) {
+		err = -ENOMEM;
+		TSRA_DEV_LOG_ERROR(&pdev->dev,
+				  "Invalid BAR2 size: %llu, expected %llu (doorbell stride %u)\n",
+				  (unsigned long long)pci_resource_len(pdev, 2),
+				  (unsigned long long)bar2_len, db_stride);
+		goto invalid_bar2;
+	}
+	mdev->bar2 = ioremap(pci_resource_start(pdev, 2), bar2_len);
 	if (!mdev->bar2) {
 		err = -ENOMEM;
 		TSRA_DEV_LOG_ERROR(&pdev->dev, "BAR2 remap error\n");
 		goto invalid_bar2;
 	}
 
-	if (pci_resource_len(pdev, 4) != BAR4_LEN) {
+	if (pci_resource_len(pdev, 4) != bar4_len) {
 		err = -ENOMEM;
 		TSRA_DEV_LOG_ERROR(&pdev->dev, "Invalid BAR4 size\n");
 		goto invalid_bar4;
 	}
 
-	mdev->bar4 = ioremap(pci_resource_start(pdev, 4), BAR4_LEN);
+	mdev->bar4 = ioremap(pci_resource_start(pdev, 4), bar4_len);
 	if (!mdev->bar4) {
 		err = -ENOMEM;
 		TSRA_DEV_LOG_ERROR(&pdev->dev, "BAR4 remap error\n");
 		goto invalid_bar4;
 	}
 
+	*validated_stride = db_stride;
 	return 0;
 
 invalid_bar4:
@@ -264,15 +310,17 @@ static int tsra_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	pci_set_drvdata(pdev, mdev);
 	mdev->pdev = pdev;
+	mdev->layout = (const struct tsra_hw_layout *)id->driver_data;
 
-	err = tsra_remap_bars(pdev);
+	err = tsra_remap_bars(pdev, &ctrl_cfg.db_stride);
 	if (err) {
 		TSRA_DEV_LOG_ERROR(&pdev->dev,
 				   "tsra_remap_bars failed pdev:%p\n", pdev);
 		goto remap_fail;
 	}
 
-	irq_cnt = pci_alloc_irq_vectors(pdev, MIN_MSIX_CNT, MAX_MSIX_CNT,
+	irq_cnt = pci_alloc_irq_vectors(pdev, MIN_MSIX_CNT,
+					mdev->layout->max_msix_cnt,
 					PCI_IRQ_MSIX);
 	if (irq_cnt < 0) {
 		err = irq_cnt;
@@ -285,6 +333,7 @@ static int tsra_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mdev->irq_cnt = irq_cnt;
 
 	ctrl_cfg.pdev = pdev;
+	ctrl_cfg.layout = mdev->layout;
 	ctrl_cfg.ctrl_reg = mdev->bar0;
 	ctrl_cfg.db_reg = mdev->bar2;
 	ctrl_cfg.irq_cnt = mdev->irq_cnt;
@@ -372,7 +421,10 @@ static void tsra_shutdown(struct pci_dev *pdev)
 }
 
 static const struct pci_device_id tsra_id_table[] = {
-	{ PCI_DEVICE(PCI_VENDOR_ID_MSFT, PCI_DEVICE_ID_TSRA) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_MSFT, PCI_DEVICE_ID_TSRA),
+	  .driver_data = (kernel_ulong_t)&tsra_hw_layout_gen1 },
+	{ PCI_DEVICE(PCI_VENDOR_ID_MSFT, PCI_DEVICE_ID_TSRA_GEN2),
+	  .driver_data = (kernel_ulong_t)&tsra_hw_layout_gen2 },
 	{ 0 },
 };
 

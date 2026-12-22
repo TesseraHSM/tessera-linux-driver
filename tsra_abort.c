@@ -460,10 +460,33 @@ int tsra_abort(struct tsra_ctrl *ctrl, struct tsra_ioq *ioq,
 	bool lvl1_abort = PERFORM_L1_ABORT(abort_type);
 
 	/*
-	 * Serialize monitor stop/recover/restart with removal. Stop the monitor
-	 * before taking abort_mutex: its callback may need that mutex while
-	 * cancel_delayed_work_sync() waits. The callback never takes hmon_mutex
-	 * and handles its own rescheduling.
+	 * hmon_mutex protects the health monitor's stop/recover/restart lifecycle;
+	 * abort_mutex protects recovery itself and the recovery_enabled gate.
+	 * Non-monitor callers always take hmon_mutex before abort_mutex and hold
+	 * it until recovery and any monitor restart have finished. This prevents
+	 * concurrent callers from cancelling or reinitializing the same delayed
+	 * work, or restarting it after removal has drained it.
+	 *
+	 * Stop the monitor BEFORE taking abort_mutex. cancel_delayed_work_sync()
+	 * waits for a running callback, and that callback may need abort_mutex
+	 * to recover the device. Cancelling while holding abort_mutex would
+	 * deadlock: this caller waits for the monitor, which waits for the mutex.
+	 *
+	 * The monitor callback must NEVER acquire hmon_mutex: a non-monitor
+	 * caller may hold it while waiting for the callback to finish. Monitor
+	 * recovery therefore takes only abort_mutex and neither cancels nor
+	 * restarts its own work; the callback handles its own rescheduling.
+	 *
+	 * Removal/shutdown takes hmon_mutex, disables recovery under abort_mutex,
+	 * releases abort_mutex, then drains the monitor before releasing
+	 * hmon_mutex. A pending callback can finish, but cannot recover after the
+	 * gate is closed. Other non-monitor callers cannot restart the monitor
+	 * during this sequence and will see recovery_enabled == false afterward.
+	 *
+	 * Successful non-monitor recovery, including an already-completed
+	 * command, restarts the monitor while both mutexes are held. Failed
+	 * recovery and disabled/not-ready exits leave it stopped. Release
+	 * abort_mutex before hmon_mutex on every non-monitor exit.
 	 */
 	if (!called_from_hmon) {
 		mutex_lock(&ctrl->hmon_mutex);

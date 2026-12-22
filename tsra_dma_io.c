@@ -115,6 +115,13 @@ static int tsra_dma_io_compute_pages(void *ubuff, u32 ubuff_sz)
 	uaddr = (unsigned long)ubuff;
 	count = (unsigned long)ubuff_sz;
 
+	/*
+	 * Defense-in-depth: uaddr + count + (PAGE_SIZE - 1) is computed with
+	 * checked arithmetic so an overflow here is detected and rejected
+	 * (returns 0, which callers already treat as a failure) instead of
+	 * silently wrapping, even though uaddr/count are presently bounded
+	 * such that this cannot occur in practice.
+	 */
 	if (check_add_overflow(uaddr, count, &sum) ||
 	    check_add_overflow(sum, (unsigned long)(PAGE_SIZE - 1), &span))
 		return 0;
@@ -187,6 +194,9 @@ static int tsra_dma_io_alloc_coh_mem(struct tsra_dma_io *dma_io)
 	 */
 	seg_cnt = (dma_io->sg_cnt / data_desc_cnt_per_seg) + 1;
 
+	// Total memory size, computed with checked multiplication
+	// (defense-in-depth) so an overflow is rejected rather than
+	// silently truncating the size handed to dma_alloc_coherent().
 	if (check_mul_overflow(seg_cnt, (u32)PAGE_SIZE, &coh_mem_sz)) {
 		TSRA_DEV_LOG_ERROR(
 			&dma_io->pdev->dev,
@@ -299,8 +309,8 @@ int tsra_dma_io_init(
 	struct pci_dev *pdev, void *uva, /*< user buffer vir addr*/
 	u32 ubuff_sz, /*< size of the user buffer*/
 	enum dma_data_direction dir, /*< DMA direction*/
-	struct tsra_dma_io *dma_io) /*< The DMA IO structure to prepare*/
-{
+	struct tsra_dma_io *dma_io)
+{ /*< The DMA IO structure to prepare */
 	u32 pg_cnt = 0;
 	int npages_pinned = 0;
 	int rw_flags = 0;
@@ -327,7 +337,8 @@ int tsra_dma_io_init(
 
 	pg_cnt = tsra_dma_io_compute_pages(uva, ubuff_sz);
 
-	if (!pg_cnt || ((uva + ubuff_sz) < uva)) {
+	if (!pg_cnt ||
+	    (((unsigned char *)uva + ubuff_sz) < (unsigned char *)uva)) {
 		TSRA_DEV_LOG_ERROR(
 			&pdev->dev,
 			"%s: Failed To Compute Pages Correctly [EINVAL]\n",
@@ -348,6 +359,10 @@ int tsra_dma_io_init(
 	 * https://stackoverflow.com/questions/58413297/how-to-avoid-high-cpu-usage-while-reading-writing-character-device
 	 */
 
+	// The size of the scatter gather list and page array we need,
+	// computed with checked arithmetic (defense-in-depth) so an
+	// overflow is rejected rather than silently truncating the
+	// allocation handed to kzalloc().
 	if (check_mul_overflow((u32)sizeof(struct scatterlist), pg_cnt, &sg_arr_sz) ||
 	    check_mul_overflow((u32)sizeof(struct page *), pg_cnt, &pg_arr_sz) ||
 	    check_add_overflow(sg_arr_sz, pg_arr_sz, &sz_to_alloc)) {

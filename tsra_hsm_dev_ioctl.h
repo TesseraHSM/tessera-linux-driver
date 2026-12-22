@@ -119,7 +119,7 @@ struct tsra_cp_generic_ioctl_indata {
  *  associate a request with its completion
  *
  *  status: This contains status for the execution of the
- *     command on the device. This is Lion device specific.
+ *     command on the device. This is Gen 1 device specific.
  *     A value of zero implies success. All other values indicate
  *     failure.
  *
@@ -186,24 +186,6 @@ struct tsra_cp_generic_cmd {
 #define TSRA_GET_DEV_INFO_IOCTL _IOWR('B', 0x4, struct tsra_ctrl_dev_info)
 
 
-#ifdef TEST_HOOK_SUPPORT
-struct tsra_ctrl_test_hook_data {
-	u32 abort_in_prog; // Is Abort In Progress
-	u32 lvl1_abort_cnt; /* Number Of Times Leve1-1 Abort Has Happened*/
-	u32 lvl2_abort_cnt; /* Number Of Times Level-2 Abort Has Happened*/
-	u64 proc_not_own_fd; /* Driver detected Owning Process Is NOT Firing IOCTL */
-	u64 session_flush_cnt; /* Number Of Times Driver Issues Flush Session (On FD Close)*/
-	u64 close_non_own_proc_cnt; /* Number Of Times FD Closed By Process Not Owning The FD*/
-};
-
-/*
- * ioctl :- TSRA_GET_DRIVER_TEST_HOOK_DATA
- * This ioctl is used to query the driver test hooks data
- * Only available when TEST_HOOK_SUPPORT Flag is defined
- */
-#define TSRA_GET_DRIVER_TEST_HOOK_DATA \
-	_IOWR('B', 0x5, struct tsra_ctrl_test_hook_data)
-#endif //TEST_HOOK_SUPPORT
 
 typedef enum {
 	ABORT_TYPE_RESERVED = 0, // RESERVED For Driver Use
@@ -301,5 +283,43 @@ struct tsra_ctrl_data_xfer_cmd {
 
 #define TSRA_CTRL_PATH_DATA_XFER \
 	_IOWR('B', 0x7, struct tsra_ctrl_data_xfer_cmd)
+
+/*
+ * Gen2-only transport. The generic prefix retains all buffer validation and
+ * process-ownership checks. op is 0 (capability probe, no device command),
+ * 1 (sealed TBOR) or 2 (session flush).
+ * tag/iv are input request and output response seals, never payload bytes.
+ * The legacy generic and DATA_XFER ABIs are unchanged.
+ */
+struct tsra_tbor_transport {
+	__u32 op;
+	__u32 frame_id;
+	__u32 key_index;
+	__u32 aad_length;
+	__u8 tag[16];
+	__u8 iv[12];
+	__u16 error;
+	__u16 reserved;
+};
+
+struct tsra_tbor_secure_cmd {
+	struct tsra_ctrl_data_xfer_cmd data_xfer_cmd;
+	struct tsra_tbor_transport transport;
+};
+
+static_assert(sizeof(struct tsra_tbor_transport) == 48);
+static_assert(sizeof(struct tsra_ctrl_data_xfer_cmd) == 1656);
+static_assert(sizeof(struct tsra_tbor_secure_cmd) == 1704);
+static_assert(__builtin_offsetof(struct tsra_tbor_secure_cmd,
+				transport) == 1656);
+
+/*
+ * One Gen2 secure entry point: count 0 uses generic CP (cmdset 0),
+ * count 1..64 uses directional OOB (cmdset 1). Probe and flush require
+ * count 0 and no CP buffers. This replaces both earlier secure ABIs;
+ * userspace and driver must be upgraded together.
+ */
+#define TSRA_CTRL_PATH_ENCRYPT_DECRYPT \
+	_IOWR('B', 0x8, struct tsra_tbor_secure_cmd)
 
 #endif //_LINUX_TSRA_HSM_DEV_IOCTL_H

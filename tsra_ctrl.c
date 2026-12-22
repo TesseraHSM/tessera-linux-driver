@@ -536,20 +536,22 @@ static int tsra_ctrl_ident_init(struct tsra_ctrl *ctrl)
 
 	/*
 	 * Basic validation of the sizes of the FP and HSM queues (to be
-	 * consistent with Windows driver)
+	 * consistent with Windows driver). The FP completion entry size
+	 * depends on the device generation.
 	 */
-	if ((ctrl->ident->cp_sqes.fld.max != CP_SQE_SZ_POWOFTWO) ||
-	    (ctrl->ident->cp_cqes.fld.max != CP_CQE_SZ_POWOFTWO) ||
+	if ((ctrl->ident->cp_sqes.fld.max != ctrl->layout->cp_sqe_pow2) ||
+	    (ctrl->ident->cp_cqes.fld.max != ctrl->layout->cp_cqe_pow2) ||
 	    (ctrl->ident->fp_sqes.fld.max != FP_SQE_SZ_POWOFTWO) ||
-	    (ctrl->ident->fp_cqes.fld.max != FP_CQE_SZ_POWOFTWO)) {
+	    (ctrl->ident->fp_cqes.fld.max != ctrl->layout->fp_cqe_pow2)) {
 		TSRA_DEV_LOG_ERROR(
 			dev,
 			"Identify data reported by controller mismatched between CQE and SQE Reported: [CPSQES: %d, CPCQES: %d, FPSQES: %d, FPCQES: %d] Expected: [CPSQES: %d, CPCQES: %d, FPSQES: %d, FPCQES: %d]\n",
 			ctrl->ident->cp_sqes.fld.max,
 			ctrl->ident->cp_cqes.fld.max,
 			ctrl->ident->fp_sqes.fld.max,
-			ctrl->ident->fp_cqes.fld.max, CP_SQE_SZ, CP_CQE_SZ,
-			FP_SQE_SZ, FP_CQE_SZ);
+			ctrl->ident->fp_cqes.fld.max,
+			ctrl->layout->cp_sqe_pow2, ctrl->layout->cp_cqe_pow2,
+			FP_SQE_SZ_POWOFTWO, ctrl->layout->fp_cqe_pow2);
 
 		err = -EINVAL;
 		goto cmd_fail;
@@ -587,6 +589,7 @@ static int tsra_ctrl_hsm_init(struct tsra_ctrl *ctrl, const bool abort)
 
 	cfg.ctrl = ctrl;
 	cfg.ioq_db = ctrl->db_reg;
+	cfg.ioq_db_stride = ctrl->db_stride;
 	cfg.ioq_id_start = HSM_MIN_ID;
 	cfg.ioq_size = HSM_IOQ_SZ;
 	cfg.msix_max_cnt = (ctrl->irq_cnt - 1) / 2;
@@ -638,10 +641,11 @@ static int tsra_ctrl_aes_init(struct tsra_ctrl *ctrl, const bool abort)
 
 	cfg.ctrl = ctrl;
 	cfg.ioq_db = ctrl->db_reg;
-	cfg.ioq_id_start = AES_MIN_ID;
+	cfg.ioq_db_stride = ctrl->db_stride;
+	cfg.ioq_id_start = ctrl->layout->aes_ioq_id_start;
 	cfg.ioq_size = AES_IOQ_SZ;
 	cfg.msix_max_cnt = ctrl->irq_cnt / 2;
-	cfg.msix_start = 16;
+	cfg.msix_start = ctrl->layout->aes_msix_start;
 
 	TSRA_DEV_LOG_ENTRY(
 		dev,
@@ -836,9 +840,21 @@ void tsra_ctrl_quiesce_recovery(struct tsra_ctrl *ctrl)
 	ctrl->recovery_enabled = false;
 	mutex_unlock(&ctrl->abort_mutex);
 
-	/* A pending monitor may need abort_mutex while cancellation waits. */
+	/* Drain work only after blocking recovery, and without holding its mutex. */
 	tsra_cleanup_hmon(ctrl);
 	mutex_unlock(&ctrl->hmon_mutex);
+}
+
+u32 tsra_ctrl_read_db_stride(struct tsra_ctrl_reg __iomem *reg)
+{
+	union tsra_ctrl_reg_cap cap;
+	void __iomem *cap_reg = &reg->cap;
+
+	/* CAP is 64 bits wide; DSTRD is in the upper dword */
+	cap.val = ((u64)readl(cap_reg + sizeof(u32)) << 32) | readl(cap_reg);
+
+	/* Doorbell stride is (4 << DSTRD) bytes (NVMe CAP.DSTRD) */
+	return 4U << cap.fld.dstrd;
 }
 
 int tsra_ctrl_init(struct tsra_ctrl *ctrl,
@@ -850,11 +866,14 @@ int tsra_ctrl_init(struct tsra_ctrl *ctrl,
 	struct fw_capabilities fw_caps;
 
 	TSRA_CTRL_ST_RESET(ctrl);
-	TSRA_CTRL_SET_ABORT_STATE(ctrl, TSRA_CONTROLLER_IS_NOT_IN_ABORT);
 
 	ctrl->pdev = cfg->pdev;
+	ctrl->layout = cfg->layout;
 	ctrl->reg = cfg->ctrl_reg;
 	ctrl->db_reg = cfg->db_reg;
+	ctrl->db_stride = cfg->db_stride;
+	TSRA_DEV_LOG_INFO(&ctrl->pdev->dev, "Doorbell stride: %u bytes\n",
+			  ctrl->db_stride);
 	ctrl->irq_cnt = cfg->irq_cnt;
 	ctrl->is_pf = cfg->is_pf;
 	ctrl->ctrl_irq_allocated = false;
@@ -865,6 +884,7 @@ int tsra_ctrl_init(struct tsra_ctrl *ctrl,
 	ioq_cfg.id = TSRA_CTRL_IOQ_ID;
 	ioq_cfg.size = TSRA_CTRL_IOQ_SIZE;
 	ioq_cfg.db = ctrl->db_reg;
+	ioq_cfg.db_stride = ctrl->db_stride;
 	ioq_cfg.ops = &tsra_ctrl_ioq_ops;
 	ioq_cfg.dev = &ctrl->pdev->dev;
 	TSRA_LOG_ENTRY("%s tsra_ctrl:%p\n", __func__, ctrl);
@@ -872,6 +892,8 @@ int tsra_ctrl_init(struct tsra_ctrl *ctrl,
 	TSRA_CTRL_ST_IN_PROGRESS(ctrl);
 
 	if (!abort) {
+		TSRA_CTRL_SET_ABORT_STATE(
+			ctrl, TSRA_CONTROLLER_IS_NOT_IN_ABORT);
 		mutex_init(&ctrl->abort_mutex);
 		mutex_init(&ctrl->hmon_mutex);
 		ctrl->recovery_enabled = true;
@@ -913,15 +935,16 @@ int tsra_ctrl_init(struct tsra_ctrl *ctrl,
 	ctrl->aes_gcm_align_workaround=fw_caps.aes_gcm_workaround?true:false;
 	TSRA_LOG_INFO("%s Firmware Feature GCM Workaround %d", __func__, ctrl->aes_gcm_align_workaround);
 
-	ctrl->level_one_abort_count = 0;
-	ctrl->level_two_abort_count = 0;
-	ctrl->proc_not_own_fd_cnt = 0;
-	ctrl->session_flush_cnt = 0;
-	ctrl->close_by_not_own_proc_cnt = 0;
+	if (!abort) {
+		ctrl->level_one_abort_count = 0;
+		ctrl->level_two_abort_count = 0;
+		ctrl->proc_not_own_fd_cnt = 0;
+		ctrl->session_flush_cnt = 0;
+		ctrl->close_by_not_own_proc_cnt = 0;
 
-	if (!abort)
 		// Everything is good, setup the health Monitor
 		tsra_setup_hmon(ctrl);
+	}
 
 	get_random_bytes(&ctrl->entropy_data,
 			 TSRA_CTRL_DEV_INFO_ENTROPY_LENGTH);
@@ -968,9 +991,10 @@ int tsra_ctrl_deinit(struct tsra_ctrl *ctrl, const bool abort,
 
 		/*
 		 * Disabling hardware does not drain host IRQs or their tasklets.
-		 * Synchronize each IRQ, then drain its tasklet before flushing
-		 * commands while all queues are still alive.
+		 * Disable and synchronize each IRQ before draining its tasklet,
+		 * then flush commands while all queues are still alive.
 		 */
+
 		TSRA_DEV_LOG_ALWAYS(&ctrl->pdev->dev, "L2-Abort: Disable Interrupts + Kill Tasklet\n");
 		tsra_ctrl_disable_irq(ctrl);
 		tsra_ioq_pool_disable_irqs(&ctrl->hsm.ioq_pool);
@@ -994,7 +1018,7 @@ int tsra_ctrl_deinit(struct tsra_ctrl *ctrl, const bool abort,
 		// firing the delete queue commands here which need
 		// to respond, and then freeing the queue's memory out.
 		//
-		/* Keep the admin IRQ enabled for hardware queue-deletion commands. */
+		/* Keep the admin IRQ enabled for the hardware queue-deletion commands. */
 		tsra_ioq_pool_disable_irqs(&ctrl->hsm.ioq_pool);
 		if (!tsra_ctrl_fp_disabled())
 			tsra_ioq_pool_disable_irqs(&ctrl->aes.ioq_pool);

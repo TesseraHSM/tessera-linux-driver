@@ -74,14 +74,15 @@ int tsra_aes_cmd_process(struct tsra_aes *aes, struct tsra_aes_cmd *cmd)
 	ktime_t start_time, end_time;
 	/* count is the total # of queues in the pool */
 
-	if (aes->ioq_pool.ioq_select_id < AES_MIN_ID) {
+	if (aes->ioq_pool.ioq_select_id < aes->ioq_pool.ioq_start_idx) {
 		TSRA_DEV_LOG_ERROR(
 			dev,
 			"[ERROR:%s] AES controller. Current IOQ id:%d is invalid. Must be >= %d\n",
-			__func__, aes->ioq_pool.ioq_select_id, AES_MIN_ID);
+			__func__, aes->ioq_pool.ioq_select_id,
+			aes->ioq_pool.ioq_start_idx);
 
 		/* do not error it but reset it*/
-		aes->ioq_pool.ioq_select_id = AES_MIN_ID;
+		aes->ioq_pool.ioq_select_id = aes->ioq_pool.ioq_start_idx;
 	}
 
 	if (TSRA_CTRL_IS_ABORT_IN_PROGRESS(aes->ctrl)) {
@@ -93,8 +94,9 @@ int tsra_aes_cmd_process(struct tsra_aes *aes, struct tsra_aes_cmd *cmd)
 		return -EAGAIN;
 	}
 
-	ioq = tsra_ioq_find_queue_for_submission(&aes->ioq_pool, AES_MIN_ID,
-						 dev, &aes->aes_lock);
+	ioq = tsra_ioq_find_queue_for_submission(
+		&aes->ioq_pool, aes->ioq_pool.ioq_start_idx, dev,
+		&aes->aes_lock);
 
 	if (ioq == NULL) {
 		TSRA_DEV_LOG_ERROR(
