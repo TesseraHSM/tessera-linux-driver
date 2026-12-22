@@ -138,6 +138,7 @@ int tsra_aes_init(struct tsra_aes *aes, struct tsra_aes_cfg *aes_cfg,
 	ioq_pool_cfg.ctrl = aes_cfg->ctrl;
 	ioq_pool_cfg.pdev = aes_cfg->ctrl->pdev;
 	ioq_pool_cfg.ioq_db = aes_cfg->ioq_db;
+	ioq_pool_cfg.ioq_db_stride = aes_cfg->ioq_db_stride;
 	ioq_pool_cfg.ioq_id_start = aes_cfg->ioq_id_start;
 	ioq_pool_cfg.ioq_size = aes_cfg->ioq_size;
 	ioq_pool_cfg.ioq_type = TSRA_IOQ_TYPE_AES;

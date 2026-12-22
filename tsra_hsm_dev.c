@@ -9,6 +9,7 @@
 #include "tsra_abort.h"
 #include "tsra_dma_io.h"
 
+#include <linux/capability.h>
 #include <linux/idr.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -188,7 +189,8 @@ static int tsra_hsm_passthrough_cmd(
 	dma_addr_t dst_buf_first_4K_pa, dma_addr_t dst_buf_second_4K_pa,
 	const __u32 dst_buf_length,
 	union tsra_hsm_generic_cmd_sqe_src_data *src_data,
-	struct tsra_hsm_cmd_generic_cqe *cqe, int *cpl_sts)
+	struct tsra_hsm_cmd_generic_cqe *cqe, int *cpl_sts,
+	struct tsra_tbor_transport *transport)
 {
 	struct tsra_hsm_generic_cmd hsm_generic_cmd;
 	int err;
@@ -198,6 +200,7 @@ static int tsra_hsm_passthrough_cmd(
 	hsm_generic_cmd.tag = -1;
 	init_completion(&hsm_generic_cmd.cmpl);
 	hsm_generic_cmd.completion_status = TSRA_IOQ_CMD_STS_UNDEFINED;
+	hsm_generic_cmd.transport = transport;
 
 	hsm_generic_cmd.sqe.psdt = (psdt & 0x3);
 	hsm_generic_cmd.sqe.set = (cmdset & 0xf);
@@ -260,7 +263,7 @@ void tsra_hsm_force_close_session(struct tsra_hsm *hsm,
 	 */
 	(void)tsra_hsm_passthrough_cmd(hsm, TSRA_HSM_FLUSH_SESSION_OPCODE,
 					 CP_CMD_SESSION_GENERIC, 0, 0, 0, 0, 0,
-					 0, 0, &src_data, NULL, &cpl_sts_out);
+					 0, 0, &src_data, NULL, &cpl_sts_out, NULL);
 
 	mutex_lock(&hsm->ctrl->abort_mutex);
 	hsm->ctrl->session_flush_cnt += 1;
@@ -301,6 +304,39 @@ static void tsra_hsm_process_session_in_cmd_completion(
 {
 	int i;
 	u8 session_found = 0;
+
+	/*
+	 * Gen2 completions echo back neither the opcode nor any session
+	 * control flags (see tsra_hsm_ioq_ops_gen2_cqe_fixup(): the whole
+	 * cqe is memset to 0 before only byte_count/sqhd/sqid/cid/psf are
+	 * filled in), so none of the opcode/flag matching below applies to
+	 * Gen2. We do, however, always know the session id for
+	 * close/in-session requests from src_data (the request itself), so
+	 * use that plus the completion status to keep ctxt->sessions[] in
+	 * sync with the lazy registration done in
+	 * tsra_hsm_validate_session_in_ioctl_cmd().
+	 */
+	if (ctxt->hsm->ctrl->layout->hsm_gen2) {
+		if (src_data->session_data.session_ctrl_flags.opcode ==
+			    TSRA_OPCODE_FLOW_CLOSE_SESSION &&
+		    cqe->psf.fld.sc == 0) {
+			for (i = 0; i < TSRA_MAX_SESSIONS_PER_FD; i++) {
+				if (ctxt->sessions[i].valid &&
+				    ctxt->sessions[i].id ==
+					    src_data->session_data
+						    .session_id) {
+					ctxt->sessions[i].valid = 0;
+					ctxt->sessions[i].id = (u16)-1;
+					ctxt->sessions[i]
+						.short_app_id_is_valid = false;
+					ctxt->sessions[i].short_app_id =
+						(u8)-1;
+					break;
+				}
+			}
+		}
+		return;
+	}
 
 	if (cqe->psf.fld.sc) {
 		TSRA_DEV_LOG_ERROR(
@@ -451,6 +487,11 @@ static int tsra_hsm_validate_session_in_ioctl_cmd(
 {
 	u8 session_ctrl_opcode =
 		cmd->in.u.session_data.session_control_flags.u.opcode;
+	/*
+	 * Devices with Gen2 completions do not report sessions, so the driver
+	 * cannot track them and leaves session validation to the device.
+	 */
+	bool track_sessions = !ctxt->hsm->ctrl->layout->hsm_gen2;
 	int i;
 	u8 free_slot_found = 0;
 	u8 session_found = 0;
@@ -469,8 +510,9 @@ static int tsra_hsm_validate_session_in_ioctl_cmd(
 	 * If the application is trying to close a session or perform
 	 * an insession command, check that a session is already opened
 	 */
-	if ((session_ctrl_opcode == TSRA_OPCODE_FLOW_CLOSE_SESSION) ||
-	    (session_ctrl_opcode == TSRA_OPCODE_FLOW_IN_SESSION)) {
+	if (track_sessions &&
+	    ((session_ctrl_opcode == TSRA_OPCODE_FLOW_CLOSE_SESSION) ||
+	     (session_ctrl_opcode == TSRA_OPCODE_FLOW_IN_SESSION))) {
 		for (i = 0; i < TSRA_MAX_SESSIONS_PER_FD; i++) {
 			if (ctxt->sessions[i].valid) {
 				session_found = 1;
@@ -511,10 +553,81 @@ static int tsra_hsm_validate_session_in_ioctl_cmd(
 		}
 	}
 
+	/*
+	 * Gen2 lazy session registration.
+	 *
+	 * Gen2's OPEN_SESSION completion cannot carry the newly assigned
+	 * session id (the Gen2 CQE has no session_id field; the id only
+	 * exists inside the TBOR-encrypted response payload the kernel
+	 * never parses), so ctxt->sessions[] is never populated at OPEN
+	 * time for Gen2 and the block above is skipped entirely
+	 * (track_sessions is false).
+	 *
+	 * However every CLOSE_SESSION/IN_SESSION request *does* carry a
+	 * real, caller-known session id in cleartext in the raw ioctl
+	 * (firmware needs it unsealed to look up the session key). Use
+	 * that to lazily record the session the first time we see it
+	 * referenced, so ctxt->sessions[] stays populated enough for
+	 * tsra_hsm_close_sessions() to force-close it on fd release if the
+	 * caller never explicitly closes it.
+	 */
+	if (!track_sessions &&
+	    ((session_ctrl_opcode == TSRA_OPCODE_FLOW_CLOSE_SESSION) ||
+	     (session_ctrl_opcode == TSRA_OPCODE_FLOW_IN_SESSION))) {
+		if (!cmd->in.u.session_data.session_control_flags.u
+			     .session_id_is_valid) {
+			TSRA_DEV_LOG_ERROR(
+				ctxt->hsm->cdev_dev,
+				"[%s:ERROR ctxt:%p] Ioctl buffer validation failed. opcode[%d] Caller trying to close a non-present session\n",
+				__func__, ctxt, session_ctrl_opcode);
+			cmd->out.u.generic.ioctl_extended_status =
+				TSRA_CP_GENERIC_IOCTL_SESSION_ID_MISMATCH;
+			return -EINVAL;
+		}
+
+		session_found = 0;
+		for (i = 0; i < TSRA_MAX_SESSIONS_PER_FD; i++) {
+			if (ctxt->sessions[i].valid &&
+			    ctxt->sessions[i].id ==
+				    cmd->in.u.session_data.session_id) {
+				session_found = 1;
+				break;
+			}
+		}
+
+		if (!session_found) {
+			for (i = 0; i < TSRA_MAX_SESSIONS_PER_FD; i++) {
+				if (!ctxt->sessions[i].valid) {
+					ctxt->sessions[i].valid = true;
+					ctxt->sessions[i].id =
+						cmd->in.u.session_data
+							.session_id;
+					ctxt->sessions[i]
+						.short_app_id_is_valid = false;
+					session_found = 1;
+					break;
+				}
+			}
+
+			if (!session_found) {
+				TSRA_DEV_LOG_ERROR(
+					ctxt->hsm->cdev_dev,
+					"[%s:ERROR ctxt:%p] Ioctl buffer validation failed. opcode[%d] No space to lazily track gen2 session[%d]. Max[%d]\n",
+					__func__, ctxt, session_ctrl_opcode,
+					cmd->in.u.session_data.session_id,
+					TSRA_MAX_SESSIONS_PER_FD);
+				cmd->out.u.generic.ioctl_extended_status =
+					TSRA_CP_GENERIC_IOCTL_OPEN_SESSION_SESSION_LIMIT_REACHED;
+				return -EINVAL;
+			}
+		}
+	}
+
 	/* if opcode is open session, ensure we have space in our slots to store a new session.
 	 *  It may fail on the other end but we do not submit to device if we do not have space
 	 */
-	if (session_ctrl_opcode == TSRA_OPCODE_FLOW_OPEN_SESSION) {
+	if (track_sessions &&
+	    session_ctrl_opcode == TSRA_OPCODE_FLOW_OPEN_SESSION) {
 		for (i = 0; i < TSRA_MAX_SESSIONS_PER_FD; i++) {
 			if (ctxt->sessions[i].valid == 0) {
 				free_slot_found = 1;
@@ -936,7 +1049,8 @@ static int tsra_ioctl_hsm_process_data_xfer(
 	struct tsra_hsm_fd_ctxt *ctxt,
 	struct tsra_hsm *hsm,
 	struct tsra_ctrl_data_xfer_cmd *user_data_xfer_cmd,
-	unsigned long arg
+	unsigned long arg,
+	struct tsra_tbor_transport *transport
 )
 {
 	int err = -ENOMEM;
@@ -959,6 +1073,12 @@ static int tsra_ioctl_hsm_process_data_xfer(
 	struct tsra_hsm_cmd_generic_cqe cqe;
 	union tsra_hsm_generic_cmd_sqe_src_data src_data = { 0 };
 	struct tsra_dma_io *dma_io;
+	struct {
+		void *va;
+		dma_addr_t pa;
+	} *oob = NULL;
+	bool gen2 = hsm->ctrl->layout->hsm_gen2;
+	struct tsra_tbor_transport plain_transport = { 0 };
 	int dma_io_count = 0;
 	unsigned int i;
 	u8 sqe_desc_type;
@@ -975,6 +1095,24 @@ static int tsra_ioctl_hsm_process_data_xfer(
 	}
 
 	user_dst_buf_length = user_data_xfer_cmd->generic_cmd.in.dst_length;
+	if (gen2) {
+		oob = kcalloc(TSRA_MAX_DATA_XFER_BUFFERS, sizeof(*oob),
+			      GFP_KERNEL);
+		if (!oob) {
+			user_data_xfer_cmd->generic_cmd.out.u.generic.ioctl_extended_status =
+				TSRA_CP_GENERIC_IOCTL_NO_MEMORY;
+			goto error_free_dma_io;
+		}
+		if (!transport) {
+			plain_transport.op =
+				user_data_xfer_cmd->generic_cmd.in.u.session_data
+					.session_control_flags.u.opcode ==
+					TSRA_OPCODE_FLOW_IN_SESSION ?
+					TSRA_HSM_GEN2_OP_TBOR_SECURE :
+					TSRA_HSM_GEN2_OP_TBOR;
+			transport = &plain_transport;
+		}
+	}
 
 	//
 	// Just make sure that application did not pass in more than the max number of buffers we support.
@@ -1089,6 +1227,58 @@ static int tsra_ioctl_hsm_process_data_xfer(
 			goto dma_io_cleanup;
 		}
 
+		if (gen2) {
+			struct tsra_hsm_gen2_oob_desc *descs =
+				(void *)metadata_buf_va;
+			u32 len = dma_io[i].ubuff_sz;
+
+			dma_io_count = i + 1;
+			/*
+			 * Only the coherent block is exposed to Duo. Return the
+			 * user SG to CPU ownership, retaining directional page pins
+			 * (including FOLL_WRITE for outputs) until completion.
+			 */
+			dma_unmap_sg(&hsm->pdev->dev, dma_io[i].sg,
+				     dma_io[i].page_cnt, dma_io[i].dir);
+			dma_io[i].sg_cnt = 0;
+			oob[i].va = dma_alloc_coherent(&hsm->pdev->dev, len,
+						     &oob[i].pa, GFP_KERNEL);
+			if (!oob[i].va) {
+				err = -ENOMEM;
+				user_data_xfer_cmd->generic_cmd.out.u.generic.ioctl_extended_status =
+					TSRA_CP_GENERIC_IOCTL_NO_MEMORY;
+				goto dma_io_cleanup;
+			}
+			memset(oob[i].va, 0, len);
+			/*
+			 * The canonical Duo descriptor names one contiguous data
+			 * block. Keep the directional user pages pinned, but
+			 * never expose the legacy SGL segment page as that block.
+			 */
+			if (dma_io[i].dir == DMA_TO_DEVICE) {
+				if (sg_pcopy_to_buffer(dma_io[i].sg, dma_io[i].page_cnt,
+						      oob[i].va, len, 0) != len)
+					err = -EFAULT;
+				if (err)
+					goto dma_io_cleanup;
+			}
+			descs[i].addr = cpu_to_le64(oob[i].pa);
+			descs[i].len = cpu_to_le32(len);
+			/*
+			 * Forward the item's already-known direction (see the
+			 * DMA_FROM_DEVICE/DMA_TO_DEVICE choice above) into the
+			 * descriptor's reserved byte for a vsock-backed device
+			 * (tsra2sock) that cannot otherwise recover it from this
+			 * SGL-shaped descriptor alone. Real Duo/Gen2 hardware
+			 * firmware ignores this bit (see its definition's
+			 * comment).
+			 */
+			if (dma_io[i].dir == DMA_FROM_DEVICE)
+				descs[i].reserved[0] |=
+					TSRA_HSM_GEN2_OOB_DESC_DEV_WRITE;
+			continue;
+		}
+
 		err = tsra_dma_io_xlat(&dma_io[i]);
 		if (err) {
 			TSRA_DEV_LOG_ERROR(
@@ -1175,7 +1365,7 @@ static int tsra_ioctl_hsm_process_data_xfer(
 				user_dst_buf_length,
 				&src_data,
 				&cqe,
-				&cpl_sts_out);
+				&cpl_sts_out, transport);
 
 	if (err < 0) {
 		// EAGAIN is returned when abort is in progress or the command is
@@ -1204,6 +1394,12 @@ static int tsra_ioctl_hsm_process_data_xfer(
 
 	output_byte_count = user_data_xfer_cmd->generic_cmd.out.u.generic.byte_count =
 		(u32)cqe.cqe_data.session_data.byte_count;
+
+	if (gen2 && (output_byte_count > user_dst_buf_length || transport->error)) {
+		err = -EIO;
+		dma_io_count = user_data_xfer_cmd->dataxfer_buffers.buffer_cnt;
+		goto dma_io_cleanup;
+	}
 
 	if (output_byte_count > user_dst_buf_length) {
 
@@ -1238,8 +1434,28 @@ static int tsra_ioctl_hsm_process_data_xfer(
 	}
 
 	dma_io_count = user_data_xfer_cmd->dataxfer_buffers.buffer_cnt;
+	if (gen2 && !err && !cqe.psf.fld.sc) {
+		for (i = 0; i < dma_io_count; i++) {
+			u32 len = dma_io[i].ubuff_sz;
+
+			if (dma_io[i].dir != DMA_FROM_DEVICE)
+				continue;
+			if (sg_pcopy_from_buffer(dma_io[i].sg, dma_io[i].page_cnt,
+						oob[i].va, len, 0) != len)
+				err = -EFAULT;
+		}
+	}
 
 dma_io_cleanup:
+	if (oob) {
+		for (i = 0; i < dma_io_count; i++) {
+			if (oob[i].va) {
+				memzero_explicit(oob[i].va, dma_io[i].ubuff_sz);
+				dma_free_coherent(&hsm->pdev->dev, dma_io[i].ubuff_sz,
+						  oob[i].va, oob[i].pa);
+			}
+		}
+	}
 	cleanup_dma_io_array(dma_io, dma_io_count);
 	if (metadata_buf_va)
 		dma_pool_free(hsm->page_pool, metadata_buf_va, metadata_buf_pa);
@@ -1251,6 +1467,7 @@ dma_io_cleanup:
 		dst_buf_second_4K_va, dst_buf_second_4K_pa);
 
 error_free_dma_io:
+	kfree(oob);
 	kfree(dma_io);
 
 error:
@@ -1279,7 +1496,8 @@ error:
  */
 static int tsra_ioctl_hsm_process_generic_ioctl_session(
 	struct tsra_hsm_fd_ctxt *ctxt, struct tsra_hsm *hsm,
-	struct tsra_cp_generic_cmd *user_generic_cmd, unsigned long arg)
+	struct tsra_cp_generic_cmd *user_generic_cmd, unsigned long arg,
+	struct tsra_tbor_transport *transport)
 {
 	int err = -ENOMEM;
 	int cpl_sts_out = TSRA_IOQ_CMD_STS_SUCCESS;
@@ -1344,7 +1562,7 @@ static int tsra_ioctl_hsm_process_generic_ioctl_session(
 		src_buf_first_4K_pa, src_buf_second_4K_pa,
 		user_generic_cmd->in.src_length, dst_buf_first_4K_pa,
 		dst_buf_second_4K_pa, user_dst_buf_length, &src_data, &cqe,
-		&cpl_sts_out);
+		&cpl_sts_out, transport);
 
 	if (err < 0) {
 		// EAGAIN is returned when abort is in progress or the command is
@@ -1380,6 +1598,10 @@ static int tsra_ioctl_hsm_process_generic_ioctl_session(
 			ctxt, &src_data, &cqe);
 
 		output_byte_count = user_generic_cmd->out.u.generic.byte_count;
+		if (transport && output_byte_count > user_dst_buf_length) {
+			err = -EOVERFLOW;
+			goto dma_pool_alloc_fail;
+		}
 
 		/*
 		 * The following condition if true means that the device
@@ -1437,58 +1659,6 @@ error:
 	return err;
 }
 
-#ifdef TEST_HOOK_SUPPORT
-#pragma message("TEST HOOKS SUPPORT IS ENABLED")
-/**
- * tsra_ioctl_hsm_get_test_hook_data
- * Method to provide the test hook data to the application
- * Enabled only when the
- */
-static int tsra_ioctl_hsm_get_test_hook_data(struct tsra_hsm *hsm,
-					     unsigned long arg)
-{
-	int err = 0;
-	struct tsra_ctrl_test_hook_data info;
-	size_t min_size = sizeof(info);
-
-	TSRA_DEV_LOG_ENTRY(&hsm->pdev->dev, "%s hsm:%p", __func__, hsm);
-
-	// We do not need data from the user space, but just to make sure
-	// that the buffer is ok, copy the data from user.
-	if (copy_from_user(&info, (void __user *)arg, min_size)) {
-		err = -EFAULT;
-		TSRA_DEV_LOG_ERROR(
-			&hsm->pdev->dev,
-			"[hsm-get-test-hook-data] copy from user failed\n");
-		goto err;
-	}
-
-	info.abort_in_prog = TSRA_CTRL_GET_ABORT_STATE(hsm->ctrl);
-	info.lvl1_abort_cnt = hsm->ctrl->level_one_abort_count;
-	info.lvl2_abort_cnt = hsm->ctrl->level_two_abort_count;
-	info.proc_not_own_fd = hsm->ctrl->proc_not_own_fd_cnt;
-	info.session_flush_cnt = hsm->ctrl->session_flush_cnt;
-	info.close_non_own_proc_cnt = hsm->ctrl->close_by_not_own_proc_cnt;
-
-	if (copy_to_user((void __user *)arg, &info, min_size)) {
-		err = -EFAULT;
-		TSRA_DEV_LOG_ERROR(
-			&hsm->pdev->dev,
-			"[hsm-get-test-hook-data] copy to user failed");
-	}
-
-err:
-
-	TSRA_DEV_LOG_EXIT(
-		&hsm->pdev->dev,
-		"%s hsm:%p err:%d [AbrtInProgrss:%d l1AbrtCnt:%d l1AbrtCnt:%d ProcNotOwnFd:%lldd, SessionFlushCnt:%lldd CloseByOtherProc:%lld ]",
-		__func__, hsm, err, info.abort_in_prog, info.lvl1_abort_cnt,
-		info.lvl2_abort_cnt, info.proc_not_own_fd,
-		info.session_flush_cnt, info.close_non_own_proc_cnt);
-
-	return err;
-}
-#endif // TEST_HOOK_SUPPORT
 
 /*
  * tsra_ioctl_hsm_get_device_info
@@ -1579,40 +1749,11 @@ static int tsra_hsm_dev_open(struct inode *inode, struct file *file)
  * Returns 0 on success
  * Other values on failures.
  */
-static int tsra_ioctl_hsm_validate_argument(
-	struct tsra_hsm_fd_ctxt *ctxt, unsigned long arg,
-				 struct tsra_cp_generic_cmd *user_generic_cmd,
-				 enum CP_CMD_SET expected_cmdset)
+static int tsra_ioctl_hsm_validate_generic(
+	struct tsra_hsm_fd_ctxt *ctxt,
+	struct tsra_cp_generic_cmd *user_generic_cmd,
+	enum CP_CMD_SET expected_cmdset)
 {
-	struct tsra_ioctl_header hdr;
-	const size_t required_size = sizeof(struct tsra_cp_generic_cmd);
-
-	if (copy_from_user(&hdr, (void __user *)arg,
-			   sizeof(struct tsra_ioctl_header))) {
-		TSRA_DEV_LOG_ERROR(
-			ctxt->hsm->cdev_dev,
-			"[%s:ERROR] copy_from_user failed (for ioctl header) length=%d(expected)\n",
-			__func__, (__u32)sizeof(struct tsra_ioctl_header));
-		return -EINVAL;
-	}
-
-	if (hdr.szioctldata < (__u32)required_size) {
-		TSRA_DEV_LOG_ERROR(
-			ctxt->hsm->cdev_dev,
-			"[%s:ERROR] Length in ioctl header=%d is lesser than required size=%d\n",
-			__func__, hdr.szioctldata, (__u32)required_size);
-		return -EINVAL;
-	}
-
-	if (copy_from_user(user_generic_cmd, (void __user *)arg,
-			   required_size)) {
-		TSRA_DEV_LOG_ERROR(
-			ctxt->hsm->cdev_dev,
-			"[%s:ERROR] copy_from_user failed length=%d(expected)\n",
-			__func__, (u32)required_size);
-		return -EINVAL;
-	}
-
 	if (TSRA_CTRL_IS_ABORT_IN_PROGRESS(ctxt->hsm->ctrl)) {
 		TSRA_DEV_LOG_ERROR(
 			ctxt->hsm->cdev_dev,
@@ -1739,6 +1880,12 @@ static int tsra_ioctl_reset_device(struct tsra_ctrl *ctrl,
 
 	TSRA_DEV_LOG_ENTRY(dev, "%s", __func__);
 
+	if (!capable(CAP_SYS_ADMIN)) {
+		TSRA_DEV_LOG_ERROR(dev, "[%s] caller lacks CAP_SYS_ADMIN\n",
+				   __func__);
+		return -EPERM;
+	}
+
 	if (copy_from_user(&info, (void __user *)arg, sizeof(info))) {
 		err = -EFAULT;
 		TSRA_DEV_LOG_ERROR(dev, "[%s:%d] copy from user failed\n",
@@ -1825,60 +1972,39 @@ err:
 }
 
 
-static int tsra_ioctl_hsm_validate_data_xfer(
+static int tsra_ioctl_hsm_validate_argument(
 	struct tsra_hsm_fd_ctxt *ctxt, unsigned long arg,
+	struct tsra_cp_generic_cmd *user_generic_cmd,
+	enum CP_CMD_SET expected_cmdset)
+{
+	if (copy_from_user(user_generic_cmd, (void __user *)arg,
+			   sizeof(*user_generic_cmd))) {
+		TSRA_DEV_LOG_ERROR(ctxt->hsm->cdev_dev,
+				     "[%s:ERROR] copy_from_user failed\n", __func__);
+		return -EINVAL;
+	}
+	if (user_generic_cmd->hdr.szioctldata < sizeof(*user_generic_cmd)) {
+		TSRA_DEV_LOG_ERROR(ctxt->hsm->cdev_dev,
+				     "[%s:ERROR] Invalid IOCTL size %u\n", __func__,
+				     user_generic_cmd->hdr.szioctldata);
+		return -EINVAL;
+	}
+	return tsra_ioctl_hsm_validate_generic(ctxt, user_generic_cmd,
+						expected_cmdset);
+}
+
+static int tsra_ioctl_hsm_validate_data_xfer_buffers(
+	struct tsra_hsm_fd_ctxt *ctxt,
 	struct tsra_ctrl_data_xfer_cmd *user_data_xfer_cmd)
 {
-	struct tsra_ioctl_header hdr;
-	const size_t required_size = sizeof(struct tsra_ctrl_data_xfer_cmd);
 	u8 session_ctrl_opcode;
 	int err = 0;
 	int i;
 
-	/*
-	 * Validate the ioctl buffer passed in by the user.
-	 * The buffer must have an ioctl header at offset 0.
-	 * Length in the header must be at least equal to the expected length
-	 * If source buffer length is greater than zero, source buffer must be non-NULL
-	 * If destination buffer length is greater than zero, destination buffer must be NON-nULL
-	 * Length of source and destination buffers must be less or equal to 8K.
-	 *
-	 * Returns 0 on success
-	 * Other values on failures.
-	 */
-
-	if (copy_from_user(&hdr, (void __user *)arg,
-			   sizeof(struct tsra_ioctl_header))) {
-		TSRA_DEV_LOG_ERROR(
-			ctxt->hsm->cdev_dev,
-			"[%s:ERROR] copy_from_user failed (for ioctl header) length=%d(expected)\n",
-			__func__, (__u32)sizeof(struct tsra_ioctl_header));
-		return -EINVAL;
-	}
-
-	if (hdr.szioctldata < (__u32)required_size) {
-		TSRA_DEV_LOG_ERROR(
-			ctxt->hsm->cdev_dev,
-			"[%s:ERROR] Length in ioctl header=%d is lesser than required size=%d\n",
-			__func__, hdr.szioctldata, (__u32)required_size);
-		return -EINVAL;
-	}
-	
-	// Header looks ok, lets copy the entire IOCTL buffer 
-	if (copy_from_user(user_data_xfer_cmd, (void __user *)arg,
-			   required_size)) {
-		TSRA_DEV_LOG_ERROR(
-			ctxt->hsm->cdev_dev,
-			"[%s:ERROR] copy_from_user failed length=%d(expected)\n",
-			__func__, (u32)required_size);
-
-		return -EINVAL;
-	}
-
 	// validate the buffer count
 	if ( (!user_data_xfer_cmd->dataxfer_buffers.buffer_cnt) || 
 		 (user_data_xfer_cmd->dataxfer_buffers.buffer_cnt > TSRA_MAX_DATA_XFER_BUFFERS) ||
-	 	 (user_data_xfer_cmd->dataxfer_buffers.buffer_cnt > TSRA_MAX_DATA_XFER_DEVICE_BUFFERS)) {
+		 (user_data_xfer_cmd->dataxfer_buffers.buffer_cnt > TSRA_MAX_DATA_XFER_DEVICE_BUFFERS)) {
 
 		TSRA_DEV_LOG_ERROR(
 			ctxt->hsm->cdev_dev,
@@ -1893,6 +2019,19 @@ static int tsra_ioctl_hsm_validate_data_xfer(
 		return -EINVAL;
 	}
 
+	/* Validate the final generic snapshot before using any of its fields. */
+	err = tsra_ioctl_hsm_validate_generic(ctxt,
+						  &user_data_xfer_cmd->generic_cmd,
+						  CP_CMD_SET_DATA_XFER);
+	if (err)
+		return err;
+
+	if (ctxt->hsm->ctrl->layout->hsm_gen2 &&
+	    (user_data_xfer_cmd->generic_cmd.in.opc != 2 ||
+	     !user_data_xfer_cmd->generic_cmd.in.src_length ||
+	     !user_data_xfer_cmd->generic_cmd.in.dst_length))
+		return -EINVAL;
+
 	session_ctrl_opcode = user_data_xfer_cmd->generic_cmd.in.u.session_data
 				      .session_control_flags.u.opcode;
 	if ((session_ctrl_opcode != TSRA_OPCODE_FLOW_NO_SESSION) &&
@@ -1905,20 +2044,6 @@ static int tsra_ioctl_hsm_validate_data_xfer(
 			.ioctl_extended_status =
 			TSRA_CP_GENERIC_IOCTL_INVALID_SESSION_OPCODE;
 		return -EINVAL;
-	}
-
-	// Validate the generic part of the ioctl buffer.
-	err = tsra_ioctl_hsm_validate_argument(ctxt, arg,
-					       &user_data_xfer_cmd->generic_cmd,
-					       CP_CMD_SET_DATA_XFER);
-
-	if (err) {
-		TSRA_DEV_LOG_ERROR(
-			ctxt->hsm->cdev_dev,
-			"[%s:ERROR] Validation of ioctl buffer failed. err=%d\n",
-			__func__, err);
-
-		return err;
 	}
 
 	// Validate each of the data transfer buffers. 
@@ -1966,6 +2091,26 @@ static int tsra_ioctl_hsm_validate_data_xfer(
 	return 0;
 }
 
+
+static int tsra_ioctl_hsm_validate_data_xfer(
+	struct tsra_hsm_fd_ctxt *ctxt, unsigned long arg,
+	struct tsra_ctrl_data_xfer_cmd *user_data_xfer_cmd)
+{
+	if (copy_from_user(user_data_xfer_cmd, (void __user *)arg,
+			   sizeof(*user_data_xfer_cmd))) {
+		TSRA_DEV_LOG_ERROR(ctxt->hsm->cdev_dev,
+				     "[%s:ERROR] copy_from_user failed\n", __func__);
+		return -EINVAL;
+	}
+	if (user_data_xfer_cmd->generic_cmd.hdr.szioctldata <
+	    sizeof(*user_data_xfer_cmd)) {
+		TSRA_DEV_LOG_ERROR(ctxt->hsm->cdev_dev,
+				     "[%s:ERROR] Invalid DATA_XFER IOCTL size %u\n",
+				     __func__, user_data_xfer_cmd->generic_cmd.hdr.szioctldata);
+		return -EINVAL;
+	}
+	return tsra_ioctl_hsm_validate_data_xfer_buffers(ctxt, user_data_xfer_cmd);
+}
 
 static long tsra_hsm_dev_ioctl(struct file *file, unsigned int ioctl_value,
 			       unsigned long arg)
@@ -2049,7 +2194,54 @@ static long tsra_hsm_dev_ioctl(struct file *file, unsigned int ioctl_value,
 				break;
 			}
 			err = tsra_ioctl_hsm_process_generic_ioctl_session(ctxt, hsm,
-										&cmd, arg);
+										&cmd, arg, NULL);
+			break;
+		}
+		case TSRA_CTRL_PATH_ENCRYPT_DECRYPT: {
+			struct tsra_tbor_secure_cmd *secure;
+			struct tsra_cp_generic_cmd *generic;
+			struct tsra_tbor_transport *transport;
+			bool has_oob;
+
+			if (!hsm->ctrl->layout->hsm_gen2)
+				return -EOPNOTSUPP;
+			secure = kzalloc(sizeof(*secure), GFP_KERNEL);
+			if (!secure)
+				return -ENOMEM;
+			if (copy_from_user(secure, (void __user *)arg, sizeof(*secure))) {
+				kfree(secure);
+				return -EFAULT;
+			}
+			generic = &secure->data_xfer_cmd.generic_cmd;
+			transport = &secure->transport;
+			has_oob = secure->data_xfer_cmd.dataxfer_buffers.buffer_cnt != 0;
+			err = tsra_hsm_gen2_validate_secure_cmd(secure) ? -EINVAL : 0;
+			if (err)
+				TSRA_DEV_LOG_ERROR(hsm->cdev_dev,
+					"[%s:ERROR] Invalid secure command layout, operation or OOB count/cmdset\n",
+					__func__);
+			if (!err && has_oob)
+				err = tsra_ioctl_hsm_validate_data_xfer_buffers(
+					ctxt, &secure->data_xfer_cmd);
+			else if (!err)
+				err = tsra_ioctl_hsm_validate_generic(
+					ctxt, generic, CP_CMD_SESSION_GENERIC);
+			if (!err && transport->op == 0) {
+				memset(&generic->out, 0, sizeof(generic->out));
+				memset(transport, 0, sizeof(*transport));
+			} else if (!err) {
+				transport->error = 0;
+				memset(&generic->out, 0, sizeof(generic->out));
+				if (has_oob)
+					err = tsra_ioctl_hsm_process_data_xfer(
+						ctxt, hsm, &secure->data_xfer_cmd, arg, transport);
+				else
+					err = tsra_ioctl_hsm_process_generic_ioctl_session(
+						ctxt, hsm, generic, arg, transport);
+			}
+			if (copy_to_user((void __user *)arg, secure, sizeof(*secure)))
+				err = -EFAULT;
+			kfree(secure);
 			break;
 		}
 		case TSRA_CTRL_PATH_DATA_XFER: {
@@ -2098,7 +2290,7 @@ static long tsra_hsm_dev_ioctl(struct file *file, unsigned int ioctl_value,
 									ctxt,
 									hsm,
 									data_xfer_cmd,
-									arg);
+									arg, NULL);
 
 			TSRA_DEV_LOG_INFO(
 				&hsm->pdev->dev,
@@ -2144,17 +2336,6 @@ static long tsra_hsm_dev_ioctl(struct file *file, unsigned int ioctl_value,
 			break;
 		}
 
-#ifdef TEST_HOOK_SUPPORT
-		case TSRA_GET_DRIVER_TEST_HOOK_DATA:
-			err = tsra_ioctl_hsm_get_test_hook_data(ctxt->hsm, arg);
-			if (err) {
-				TSRA_DEV_LOG_ERROR(
-					&hsm->pdev->dev,
-					"HSM ioctl: HSM_GET_DEVICE_INFO failed. hsm=%p arg=%p\n",
-					hsm, (void *)arg);
-			}
-			break;
-#endif // TEST_HOOK_SUPPORT
 
 		case TSRA_IOCTL_RESET_DEVICE: {
 			err = tsra_ioctl_reset_device(hsm->ctrl, arg);

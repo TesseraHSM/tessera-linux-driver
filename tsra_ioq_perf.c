@@ -52,7 +52,7 @@ void tsra_ioq_perf_update_cntrs_after_submission(struct tsra_hsm *hsm,
 
 	/*
 	 * If the device is being reset, we cannot touch the ioqs as they
-	 * get removed and recreated dring the reset.
+	 * get removed and recreated during the reset.
 	 */
 	if (!TSRA_CTRL_ST_ISRDY(hsm->ctrl)) {
 		pr_err_ratelimited("Ignoring perf counter update during a reset!!!!\n");

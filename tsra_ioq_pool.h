@@ -32,6 +32,7 @@ struct tsra_ioq_pool_cfg {
 	u16 ioq_id_start;
 	u16 ioq_size;
 	void *ioq_db;
+	u32 ioq_db_stride;
 	struct tsra_ioq_ops *ioq_ops;
 	u16 msix_start;
 	u16 msix_max_cnt;
@@ -51,6 +52,7 @@ struct tsra_ioq_pool {
 	u16 ioq_start_idx;
 	u16 ioq_size;
 	void *ioq_db;
+	u32 ioq_db_stride;
 	struct tsra_ioq_ops *ioq_ops;
 	u16 ioq_max_cnt;
 	u16 ioq_cnt;

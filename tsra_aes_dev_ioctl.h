@@ -17,7 +17,15 @@
 #define TSRA_MAX_UNALIGNED_DATA_SZ (TSRA_AES_GCM_DATA_SZ_ALIGNMENT_BYTES - 1)
 #define TSRA_IS_AAD_ALIGNED(_size, _align) (((_size) % (_align)) == 0)
 
-/* Bound the page-count and DMA allocation arithmetic for fast-path buffers. */
+/*
+ * Upper bound (defense-in-depth) on a single AES fast-path source/
+ * destination user buffer. This is well above any real crypto workload
+ * size, but keeps the page-count/allocation-size arithmetic derived from
+ * this length (tsra_dma_io_init/tsra_dma_io_alloc_coh_mem) far away
+ * from any risk of 32-bit overflow, and mirrors the per-buffer cap
+ * (TSRA_MAX_DATA_XFER_PER_BUFFER) already enforced on the generic
+ * data-transfer ioctl path.
+ */
 #define TSRA_AES_MAX_USER_BUFF_SZ (16U * 1024U * 1024U)
 
 //Define the fast path operation codes here

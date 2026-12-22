@@ -4,6 +4,7 @@
 #include "tsra.h"
 #include "tsra_mgmt_dev_ioctl.h"
 
+#include <linux/capability.h>
 #include <linux/idr.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -99,6 +100,12 @@ static int tsra_mgmt_dev_set_res_cnt(struct tsra_mgmt *mgmt, unsigned long arg)
 
 	TSRA_DEV_LOG_ENTRY(mgmt->cdev_dev, "[ENTRY] %s tsra_mgmt:%p", __func__,
 			   mgmt);
+
+	if (!capable(CAP_SYS_ADMIN)) {
+		TSRA_DEV_LOG_ERROR(mgmt->cdev_dev,
+				   "[%s] caller lacks CAP_SYS_ADMIN\n", __func__);
+		return -EPERM;
+	}
 
 	if (copy_from_user(&info, (void __user *)arg, min_size)) {
 		err = -EFAULT;
@@ -379,6 +386,8 @@ device_create_fail:
 cdev_add_fail:
 	ida_free(&tsra_mgmt_if_dev_ida, minor);
 ida_alloc_fail:
+	/* The caller of this is not looking at the return code, so just return 0.
+	 */
 	return 0;
 }
 

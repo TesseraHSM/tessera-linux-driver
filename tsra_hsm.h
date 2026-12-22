@@ -25,6 +25,7 @@ struct tsra_hsm_cfg {
 	u16 ioq_id_start;
 	u16 ioq_size;
 	void *ioq_db;
+	u32 ioq_db_stride;
 	u16 msix_start;
 	u16 msix_max_cnt;
 };

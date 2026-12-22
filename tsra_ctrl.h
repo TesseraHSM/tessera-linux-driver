@@ -127,6 +127,8 @@ struct __packed tsra_ctrl_reg {
 
 static_assert(sizeof(struct tsra_ctrl_reg) == SZ_4K);
 
+u32 tsra_ctrl_read_db_stride(struct tsra_ctrl_reg __iomem *reg);
+
 union tsra_ctrl_ident_qes {
 	u8 val;
 	struct {
@@ -209,10 +211,14 @@ enum _TSRA_ABORT_STATE {
 #define TSRA_AES_GCM_WA_SUPPORTED(ctrl) \
 	(ctrl->aes_gcm_align_workaround)
 
+struct tsra_hw_layout;
+
 struct tsra_ctrl_cfg {
 	struct pci_dev *pdev;
+	const struct tsra_hw_layout *layout;
 	void __iomem *ctrl_reg;
 	void __iomem *db_reg;
+	u32 db_stride;
 	size_t irq_cnt;
 	bool is_pf;
 };
@@ -234,8 +240,11 @@ struct tsra_health_mon {
 
 struct tsra_ctrl {
 	struct pci_dev *pdev;
+	const struct tsra_hw_layout *layout;
 	struct tsra_ctrl_reg __iomem *reg;
 	void __iomem *db_reg;
+	/* Bytes between consecutive doorbell registers: 4 << CAP.DSTRD */
+	u32 db_stride;
 	size_t irq_cnt;
 	bool is_pf;
 	char drv_rev[TSRA_CTRL_DEV_DRV_REV_LEN];

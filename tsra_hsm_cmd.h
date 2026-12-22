@@ -6,7 +6,7 @@
 #include <linux/completion.h>
 
 #include "tsra_dma_io.h"
-
+#include "tsra_hsm_gen2.h"
 #define TSRA_HSM_CMD_CQE_SIZE 16
 #define TSRA_HSM_CMD_SQE_SIZE 64
 #define TSRA_HSM_CMD_AES_KEY_LEN 32
@@ -184,6 +184,15 @@ static_assert(sizeof(struct tsra_hsm_cmd_generic_cqe) ==
 struct tsra_hsm_generic_cmd {
 	struct tsra_hsm_cmd_generic_sqe sqe;
 	struct tsra_hsm_cmd_generic_cqe cqe;
+
+	/*
+	 * Wire entries of devices that use the Gen2 layouts (see
+	 * tsra_hsm_gen2.h); sqe/cqe above stay the layout the command code
+	 * uses. Unused on other devices.
+	 */
+	struct tsra_hsm_gen2_sqe gen2_sqe;
+	struct tsra_hsm_gen2_cqe gen2_cqe;
+	struct tsra_tbor_transport *transport;
 	unsigned int io_data;
 	struct completion cmpl;
 
